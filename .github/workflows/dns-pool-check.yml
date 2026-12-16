@@ -1,7 +1,11 @@
-# DNS 解析池抽样:直查阿里云权威 DNS,验证国内线路的加权 CNAME 池
-# 里 zj.reactnative.cn 等节点都在、默认线路正常指向 Cloudflare。
+# DNS 解析池抽样:直查阿里云权威 DNS,按域名验证当前接入方式:
+# - update.reactnative.cn:国内线路走加权 CNAME 池(zj.reactnative.cn 等),
+#   默认线路 CNAME 到 cresc.app(Cloudflare)。
+# - update.react-native.cn:2026-12 起整体接入阿里云 ESA,所有线路(含默认)
+#   CNAME 到 *.a1.initxb.com,回源池由 ESA 管理,DNS 层看不到节点;这里只校验
+#   CNAME 没被改走、且 ESA 调度域名能解析出 A 记录。
 # upptime 的 HTTP 探测只能发现"节点挂了",发现不了"节点健康但被解析池
-# 摘除/权重异常",这个 workflow 补的就是这一层。
+# 摘除/权重异常/接入被改",这个 workflow 补的就是这一层。
 name: DNS Pool Check
 on:
   schedule:
@@ -18,35 +22,49 @@ jobs:
       - name: Sample authoritative DNS
         id: probe
         env:
-          NS: dns9.hichina.com
+          NS_LIST: "dns9.hichina.com dns10.hichina.com"
           # 电信/联通/移动等国内网段,权威按 ECS 分线路应答
           SUBNETS: "219.140.60.0 123.123.10.0 39.144.93.0 112.32.0.0 58.16.19.0 222.85.0.0"
+          # 域名|国内线路必须出现的 CNAME(正则)|默认线路期望(正则)|说明
+          RULES: |
+            update.react-native.cn|\.a1\.initxb\.com\.$|\.a1\.initxb\.com\.$|阿里云 ESA
+            update.reactnative.cn|^zj\.reactnative\.cn\.$|cresc\.app\.$|cresc.app
         run: |
           set -uo pipefail
           FAIL=""
           REPORT=""
-          for domain in update.react-native.cn update.reactnative.cn; do
+          # 权威偶发超时:依次换 NS 重试,只返回第一条非错误应答
+          query() {
+            local ans ns
+            for ns in $NS_LIST; do
+              ans=$(dig +short +time=5 +tries=2 "$@" "@$ns" 2>/dev/null | grep -v '^;;' | head -1) || ans=""
+              [ -n "$ans" ] && { echo "$ans"; return; }
+            done
+            echo "(超时/空应答)"
+          }
+          while IFS='|' read -r domain line_re def_re label; do
+            [ -z "$domain" ] && continue
             answers=""
             for net in $SUBNETS; do
               for i in 1 2 3 4; do
-                ans=$(dig +short +time=5 +tries=2 +subnet="$net/24" "$domain" "@$NS" | head -1) || ans=""
-                answers="$answers"$'\n'"$ans"
+                answers="$answers"$'\n'"$(query +subnet="$net/24" "$domain")"
               done
             done
             dist=$(echo "$answers" | grep -v '^$' | sort | uniq -c | sort -rn)
             REPORT="$REPORT"$'\n'"== $domain(国内线路 24 次采样)=="$'\n'"$dist"
-            for node in zj; do
-              if ! echo "$answers" | grep -q "$node\.reactnative\.cn"; then
-                FAIL="$FAIL- \`$domain\`:\`$node.reactnative.cn\` 未出现在 24 次采样中"$'\n'
-              fi
-            done
-            def=$(dig +short +time=5 +tries=2 "$domain" "@$NS" | head -1) || def=""
-            REPORT="$REPORT"$'\n'"默认线路 -> ${def:-(空应答)}"
-            case "$def" in
-              *cresc.app*) ;;
-              *) FAIL="$FAIL- \`$domain\`:默认线路应答异常:\`${def:-空}\`(预期 CNAME 到 cresc.app)"$'\n' ;;
-            esac
-          done
+            if ! echo "$answers" | grep -qE "$line_re"; then
+              FAIL="$FAIL- \`$domain\`:国内线路 24 次采样均未出现 \`$line_re\`"$'\n'
+            fi
+            def=$(query "$domain")
+            REPORT="$REPORT"$'\n'"默认线路 -> $def"
+            if ! echo "$def" | grep -qE "$def_re"; then
+              FAIL="$FAIL- \`$domain\`:默认线路应答异常:\`$def\`(预期 CNAME 到 $label)"$'\n'
+            elif [ "$label" = "阿里云 ESA" ]; then
+              a=$(dig +short +time=5 +tries=2 "$def" A @223.5.5.5 | grep -E '^[0-9.]+$' | sort | tr '\n' ' ')
+              REPORT="$REPORT"$'\n'"ESA $def -> ${a:-(无 A 记录)}"
+              [ -n "$a" ] || FAIL="$FAIL- \`$domain\`:ESA 调度域名 \`$def\` 解析不出 A 记录"$'\n'
+            fi
+          done <<< "$RULES"
           echo "$REPORT" >> "$GITHUB_STEP_SUMMARY"
           {
             echo "report<<EOF"
