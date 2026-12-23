@@ -1,7 +1,7 @@
 url: https://update.reactnative.cn/api/status?deep=1
-status: down
-code: 503
-responseTime: 828
-lastUpdated: 2026-12-22T21:00:34.683Z
+status: up
+code: 200
+responseTime: 529
+lastUpdated: 2026-12-23T01:04:18.982Z
 startTime: 2026-08-05T05:58:03.056Z
 generator: Upptime <https://github.com/upptime/upptime>
